@@ -74,14 +74,14 @@ export PATH="$HOME/.local/bin:$PATH"
 # Added by LocalStack installer
 [[ -r "$HOME/.localstack/localstack_setup.sh" ]] && source "$HOME/.localstack/localstack_setup.sh"
 
-# Classify claude's arguments into REPLY: bare (a subcommand, help or version: run as given), direct (a print or
-# background session: run here with the wrapper's flags) or tmux (an interactive session).
+# Classify claude's arguments into REPLY: bare (a subcommand, help or version: run as given) or session (an
+# interactive, print or background session: run with the wrapper's flags).
 claude-arg-mode() {
     local subcommands=(
         agents attach auth auto-mode doctor gateway import install kill logs mcp plugin plugins purge respawn rm
         setup-token stop ultrareview update upgrade
     )
-    REPLY=tmux
+    REPLY=session
     if (( ${subcommands[(Ie)$1]} )); then
         REPLY=bare
         return
@@ -90,7 +90,6 @@ claude-arg-mode() {
     for arg in "$@"; do
         case $arg in
             -h|--help|-v|--version) REPLY=bare; return ;;
-            -p|--print|--bg|--background) REPLY=direct ;;
         esac
     done
 }
@@ -121,22 +120,7 @@ claude-launch-env() {
     )
 }
 
-# Set REPLY to the command that moves a tmux pane into this shell's directory; refuse (status 1) when that directory
-# no longer exists. tmux 3.8 has started panes in the server's own start directory even when given -c, and once that
-# directory is deleted every new pane fails, so the pane changes directory itself.
-claude-pane-cd() {
-    if [[ $PWD != /* || ! -d $PWD ]]; then
-        echo "claude: the current directory no longer exists; cd somewhere else first" >&2
-        return 1
-    fi
-    REPLY="cd ${(q)PWD} || { sleep 5; exit 1; }; "
-}
-
-# Run interactive Claude Code sessions inside tmux for detach/reattach support.
-# Claude sets the terminal title via --name or /name; a tmux hook
-# syncs the pane title to the tmux session name automatically.
-# Session-level hooks survive renames because tmux binds them to
-# the session object, not the name.
+# Launch Claude Code on the work account (Bedrock), in this terminal.
 # The Bedrock environment (~/.claudeenv) and the work settings layer reach only the claude process: no interactive
 # shell holds them.
 claude() {
@@ -174,9 +158,6 @@ claude() {
         echo "claude: $work_settings is missing; run ~/.claude/scripts/apply-settings.sh" >&2
         return 1
     fi
-    local pane_cd
-    claude-pane-cd || return 1
-    pane_cd=$REPLY
 
     # Pre-flight: ensure SSO token is valid before launching.
     # Avoids the AWS SDK hang on expired tokens (Claude Code issue #28032).
@@ -188,36 +169,17 @@ claude() {
     claude-launch-env
     launch=(env "${reply[@]}" claude)
 
-    # An empty fallback must yield no word, or --fallback-model takes the next flag as its value.
-    if [[ $mode == direct ]]; then
-        (
-            source "$HOME/.claudeenv" && [[ $CLAUDE_CODE_USE_BEDROCK == 1 ]] || { echo "$envfail" >&2; exit 1 }
-            "${launch[@]}" --model opus ${BEDROCK_OPUS_FALLBACK_ARNS:+--fallback-model=$BEDROCK_OPUS_FALLBACK_ARNS} \
-                --settings "$work_settings" --exclude-dynamic-system-prompt-sections "$@"
-        )
-        return
-    fi
-
-    # Slug is c-<abbrev>-<4hex>, derived from the cwd basename + a random
-    # 4-hex suffix. session-init.sh reads the tmux name back and uses it as
-    # the Claude sessionTitle, so tmux name and Claude title match exactly.
-    local session
-    session=$("$HOME/.claude/scripts/derive-claude-slug.sh")
-    # 16-bit collision space — vanishingly rare, but re-roll if hit.
-    while tmux has-session -t "$session" 2>/dev/null; do
-        session=$("$HOME/.claude/scripts/derive-claude-slug.sh")
-    done
-    # One command string: given several arguments, tmux runs them directly without a shell. The fallback expands in
-    # the pane, after ~/.claudeenv. The environment check is POSIX, since tmux's default-shell may be sh; the sleep
-    # keeps the pane open to show it.
-    local pane_env_check="{ . ~/.claudeenv && [ \"\$CLAUDE_CODE_USE_BEDROCK\" = 1 ]; } || "
-    pane_env_check+="{ printf '%s\\n' ${(qq)envfail} >&2; sleep 5; exit 1; }"
-    tmux new-session -s "$session" \
-        "$pane_cd$pane_env_check; exec ${(j: :)${(@q)launch}} --model opus \${BEDROCK_OPUS_FALLBACK_ARNS:+--fallback-model=\$BEDROCK_OPUS_FALLBACK_ARNS} --settings ${(q)work_settings} --exclude-dynamic-system-prompt-sections ${(j: :)${(q)@}}"
+    # An empty fallback must yield no word, or --fallback-model takes the next flag as its value; it expands in the
+    # subshell, after ~/.claudeenv.
+    (
+        source "$HOME/.claudeenv" && [[ $CLAUDE_CODE_USE_BEDROCK == 1 ]] || { echo "$envfail" >&2; exit 1 }
+        "${launch[@]}" --model opus ${BEDROCK_OPUS_FALLBACK_ARNS:+--fallback-model=$BEDROCK_OPUS_FALLBACK_ARNS} \
+            --settings "$work_settings" --exclude-dynamic-system-prompt-sections "$@"
+    )
 }
-# Launch Claude Code with a personal Pro subscription (no Bedrock).
+# Launch Claude Code with a personal Pro subscription (no Bedrock), in this terminal.
 # Strips every variable ~/.claudeenv exports, plus AWS_PROFILE and CLAUDE_CODE_USE_BEDROCK, so Claude falls back to
-# OAuth login; the shell's NuGet PAT is left alone. Wraps in tmux like claude() but skips the SSO preflight.
+# OAuth login; the shell's NuGet PAT is left alone. Skips the SSO preflight.
 claude-personal() {
     # Claude Code's shell snapshot carries this function into its Bash tool, where the session's own environment
     # decides.
@@ -238,7 +200,7 @@ claude-personal() {
     # The work Datadog MCP must not feed work observability data into a personal-account session.
     local settings='{"disabledMcpjsonServers":["datadog"]}'
 
-    # Outside tmux, still strip the work environment so auth/doctor/-p/etc. target the personal account.
+    # A bare call still strips the work environment, so auth/doctor/etc. target the personal account.
     local mode
     claude-arg-mode "$@"
     mode=$REPLY
@@ -246,33 +208,15 @@ claude-personal() {
         env "${strip[@]}" claude "$@"
         return
     fi
-    local pane_cd
-    claude-pane-cd || return 1
-    pane_cd=$REPLY
 
-    # Pre-authenticate outside tmux so the browser OAuth redirect works.
+    # Sign in before the session starts, so a print run does not stall on the browser OAuth redirect.
     if ! env "${strip[@]}" claude auth status &>/dev/null; then
         echo "Personal account authentication required..."
         env "${strip[@]}" claude auth login || return 1
     fi
 
-    if [[ $mode == direct ]]; then
-        env "${strip[@]}" "${early[@]}" claude --model opus --settings "$settings" \
-            --exclude-dynamic-system-prompt-sections "$@"
-        return
-    fi
-
-    # Personal-account variant uses prefix `p` so it's distinguishable from
-    # the work `c-` sessions in tmux.
-    local session
-    session=$("$HOME/.claude/scripts/derive-claude-slug.sh" "" p)
-    while tmux has-session -t "$session" 2>/dev/null; do
-        session=$("$HOME/.claude/scripts/derive-claude-slug.sh" "" p)
-    done
-    # One command string: given several arguments, tmux runs them directly without a shell. The pane inherits the tmux
-    # server's environment, not this shell's, so it strips again.
-    tmux new-session -s "$session" \
-        "${pane_cd}tmux set-option status-style 'bg=#eda6c2,fg=black'; unset ${(j: :)${(@q)work_vars}}; exec env ${(j: :)${(@q)early}} claude --model opus --settings ${(q)settings} --exclude-dynamic-system-prompt-sections ${(j: :)${(q)@}}"
+    env "${strip[@]}" "${early[@]}" claude --model opus --settings "$settings" \
+        --exclude-dynamic-system-prompt-sections "$@"
 }
 
 alias cat='bat --paging=never'
@@ -324,12 +268,6 @@ bup() {
     # --greedy-latest re-downloads whole cask DMGs on every run and never prunes
     # them, so the cache grows by hundreds of MB per upgrade without this.
     brew cleanup --prune=all
-}
-# List tmux sessions as "slug  <@topic>". @topic is the guessed session headline
-# a Claude Code session-topic Stop hook can set (— when unset). column aligns the
-# two fields.
-tls() {
-    tmux list-sessions -F '#{session_name}|#{?@topic,#{@topic},—}' 2>/dev/null | column -t -s '|'
 }
 alias tk='tmux kill-session -a'
 ta() {

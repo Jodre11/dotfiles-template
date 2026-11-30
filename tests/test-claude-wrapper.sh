@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Tests for the claude() and claude-personal() wrappers in zsh/.zshrc.tmpl. Each case extracts the functions, runs a
-# wrapper under `zsh -f` with stub tmux, claude and slug scripts on PATH and a scratch HOME, and checks whether claude
-# ran in a tmux pane (given as one string: tmux runs several arguments directly, without a shell) or directly, which
-# arguments claude received and whether claude-personal stripped the Bedrock environment.
+# wrapper under `zsh -f` with stub claude and tmux on PATH and a scratch HOME, and checks which arguments claude
+# received, that tmux was never called and whether claude-personal stripped the Bedrock environment.
 # Run: bash tests/test-claude-wrapper.sh
 set -euo pipefail
 
@@ -28,24 +27,15 @@ if ! command -v zsh >/dev/null 2>&1; then
     exit 0
 fi
 
-# A HOME holding a space proves the pane command string quotes every path it interpolates.
+# A HOME holding a space proves the wrappers quote every path they pass on.
 home="$tmp/home dir"
 mkdir -p "$tmp/bin" "$home/.claude/scripts" "$tmp/out"
 printf '%s\n' '{}' >"$home/.claude/settings.work.json"
 
+# The wrappers must never call tmux; the stub only logs a call so a case can prove there was none.
 cat > "$tmp/bin/tmux" <<'EOF'
 #!/usr/bin/env bash
-case "$1" in
-    has-session) exit 1 ;;
-    new-session)
-        shift 3
-        printf '%s' "$#" > "$WRAPPER_TEST_OUT/tmux-argc"
-        # A tmux server can start a pane in its own start directory rather than the caller's.
-        cd /
-        exec zsh -f -c "$1"
-        ;;
-esac
-exit 0
+printf '%s\n' "$*" >> "$WRAPPER_TEST_OUT/tmux-calls"
 EOF
 
 # The claude stub records its argv and, for each variable the cases inspect, its value or <unset>.
@@ -65,13 +55,9 @@ cat > "$tmp/bin/envchain" <<'EOF'
 printf '%s\n' "$*" >> "$WRAPPER_TEST_OUT/envchain-calls"
 EOF
 
-# The sleep stub logs its argument and returns at once, so a pane held open to show an error costs no time.
-printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$@" > "$WRAPPER_TEST_OUT/sleep-argv"\n' > "$tmp/bin/sleep"
+chmod +x "$tmp/bin/"*
 
-printf '#!/usr/bin/env bash\necho c-test-0000\n' > "$home/.claude/scripts/derive-claude-slug.sh"
-chmod +x "$tmp/bin/"* "$home/.claude/scripts/derive-claude-slug.sh"
-
-# Every wrapper runs from a caller directory holding a space; a pane must start there, not where tmux put it.
+# Every wrapper runs from a caller directory holding a space; claude must start there.
 caller="$tmp/work dir"
 mkdir -p "$caller"
 cd "$caller"
@@ -79,7 +65,7 @@ caller_physical=$(pwd -P)
 
 # Extract the wrappers, and the NuGet PAT export block once with a configured namespace and once with none.
 awk '/^claude-arg-mode\(\) \{$/,/^}$/; /^claude-work-vars\(\) \{$/,/^}$/;
-    /^claude-launch-env\(\) \{$/,/^}$/; /^claude-pane-cd\(\) \{$/,/^}$/;
+    /^claude-launch-env\(\) \{$/,/^}$/;
     /^claude\(\) \{$/,/^}$/; /^claude-personal\(\) \{$/,/^}$/' \
     "$repo_root/zsh/.zshrc.tmpl" > "$tmp/wrappers.zsh"
 pat_block=$(awk '/^if \[\[ -n "__NUGET_NAMESPACE__" \]\]; then$/,/^fi$/' "$repo_root/zsh/.zshrc.tmpl")
@@ -107,7 +93,7 @@ write_claudeenv() {
 # run_wrapper <fallback> <function> [arg...]: run <function> from $wrappers under `env -i` and zsh -f, so the
 # runner's own environment (CLAUDECODE, TMUX, a real *_NUGET_PAT) cannot leak in. The parent holds stale work
 # variables, as a shell started before the change would, and a hand-set NuGet PAT, as every shell now does; extra_env
-# adds more. Leaves tmux's argument count, claude's argv and environment, envchain's calls, the wrapper's stderr and
+# adds more. Leaves tmux's calls, claude's argv and environment, envchain's calls, the wrapper's stderr and
 # exit status, and the parent shell's ANTHROPIC_MODEL after the call in $tmp/out.
 run_wrapper() {
     local fallback=$1
@@ -138,79 +124,72 @@ args=(--resume abc --fork-session -n "two words" "semi;colon" "it's" '$(id)')
 want_args=$(printf '%s\n' "${args[@]}")
 exclude=--exclude-dynamic-system-prompt-sections
 ws="$home/.claude/settings.work.json"
-work_tmux=$(printf '%s\n' --model opus --fallback-model=fallback-arn --settings "$ws" "$exclude")
-work_direct=$work_tmux
-nofb_tmux=$(printf '%s\n' --model opus --settings "$ws" "$exclude")
-nofb_direct=$nofb_tmux
+# An interactive and a print or background run get the same flags.
+work_flags=$(printf '%s\n' --model opus --fallback-model=fallback-arn --settings "$ws" "$exclude")
+nofb_flags=$(printf '%s\n' --model opus --settings "$ws" "$exclude")
 personal_settings='{"disabledMcpjsonServers":["datadog"]}'
-personal_tmux=$(printf '%s\n' --model opus --settings "$personal_settings" "$exclude")
-personal_direct=$personal_tmux
+personal_flags=$(printf '%s\n' --model opus --settings "$personal_settings" "$exclude")
 
 run_wrapper fallback-arn claude
-check "claude, no arguments: tmux gets one command string" "1" "$(result tmux-argc)"
-check "claude, no arguments: claude gets only the wrapper's flags" "$work_tmux" "$(result claude-argv)"
+check "claude, no arguments: claude gets only the wrapper's flags" "$work_flags" "$(result claude-argv)"
+check "claude, no arguments: no tmux" "<missing>" "$(result tmux-calls)"
 
 run_wrapper fallback-arn claude "${args[@]}"
-check "claude, eight arguments: tmux gets one command string" "1" "$(result tmux-argc)"
 check "claude, eight arguments: claude gets each argument intact" \
-    "$work_tmux"$'\n'"$want_args" "$(result claude-argv)"
+    "$work_flags"$'\n'"$want_args" "$(result claude-argv)"
 
 run_wrapper "" claude --resume abc
-check "claude, empty fallback: tmux gets one command string" "1" "$(result tmux-argc)"
 check "claude, empty fallback: no --fallback-model and the next flag intact" \
-    "$nofb_tmux"$'\n'--resume$'\n'abc "$(result claude-argv)"
+    "$nofb_flags"$'\n'--resume$'\n'abc "$(result claude-argv)"
 
 run_wrapper fallback-arn claude -n logs
-check "claude, a subcommand name as an option value: still runs in tmux" "1" "$(result tmux-argc)"
+check "claude, a subcommand name as an option value: still gets the wrapper's flags" \
+    "$work_flags"$'\n'-n$'\n'logs "$(result claude-argv)"
 
 wrong=()
 for sub in agents attach auth auto-mode doctor gateway import install kill logs mcp plugin plugins purge respawn rm \
     setup-token stop ultrareview update upgrade; do
     run_wrapper fallback-arn claude "$sub" abc
-    if [[ "$(result tmux-argc)" != "<missing>" || "$(result claude-argv)" != "$sub"$'\n'abc ]]; then
+    if [[ "$(result claude-argv)" != "$sub"$'\n'abc ]]; then
         wrong+=("$sub")
     fi
 done
-check "claude, each subcommand first: runs outside tmux with only its own arguments" "" "${wrong[*]}"
+check "claude, each subcommand first: runs with only its own arguments" "" "${wrong[*]}"
 
 wrong=()
 for flag in -h --help -v --version; do
     run_wrapper fallback-arn claude --resume abc "$flag"
-    if [[ "$(result tmux-argc)" != "<missing>" || "$(result claude-argv)" != --resume$'\n'abc$'\n'"$flag" ]]; then
+    if [[ "$(result claude-argv)" != --resume$'\n'abc$'\n'"$flag" ]]; then
         wrong+=("$flag")
     fi
 done
-check "claude, help or version anywhere: runs outside tmux with only its own arguments" "" "${wrong[*]}"
+check "claude, help or version anywhere: runs with only its own arguments" "" "${wrong[*]}"
 
 wrong=()
 for flag in -p --print --bg --background; do
     run_wrapper fallback-arn claude --resume abc "$flag"
-    if [[ "$(result tmux-argc)" != "<missing>" \
-        || "$(result claude-argv)" != "$work_direct"$'\n'--resume$'\n'abc$'\n'"$flag" ]]; then
+    if [[ "$(result claude-argv)" != "$work_flags"$'\n'--resume$'\n'abc$'\n'"$flag" ]]; then
         wrong+=("$flag")
     fi
 done
-check "claude, print or background anywhere: runs outside tmux with the wrapper's flags" "" "${wrong[*]}"
+check "claude, print or background anywhere: runs with the wrapper's flags" "" "${wrong[*]}"
 
 run_wrapper "" claude -p "say ok"
-check "claude -p, empty fallback: runs outside tmux" "<missing>" "$(result tmux-argc)"
 check "claude -p, empty fallback: no --fallback-model and the prompt intact" \
-    "$nofb_direct"$'\n'-p$'\n'"say ok" "$(result claude-argv)"
+    "$nofb_flags"$'\n'-p$'\n'"say ok" "$(result claude-argv)"
 
 run_wrapper fallback-arn claude-personal "${args[@]}"
-check "claude-personal, eight arguments: tmux gets one command string" "1" "$(result tmux-argc)"
 check "claude-personal, eight arguments: claude gets each argument intact" \
-    "$personal_tmux"$'\n'"$want_args" "$(result claude-argv)"
+    "$personal_flags"$'\n'"$want_args" "$(result claude-argv)"
 check "claude-personal, eight arguments: Bedrock environment stripped" "<unset>" "$(envval CLAUDE_CODE_USE_BEDROCK)"
+check "claude-personal, eight arguments: no tmux" "<missing>" "$(result tmux-calls)"
 
 run_wrapper fallback-arn claude-personal --resume abc -p "say ok"
-check "claude-personal -p: runs outside tmux" "<missing>" "$(result tmux-argc)"
 check "claude-personal -p: claude gets the wrapper's flags and each argument" \
-    "$personal_direct"$'\n'--resume$'\n'abc$'\n'-p$'\n'"say ok" "$(result claude-argv)"
+    "$personal_flags"$'\n'--resume$'\n'abc$'\n'-p$'\n'"say ok" "$(result claude-argv)"
 check "claude-personal -p: Bedrock environment stripped" "<unset>" "$(envval CLAUDE_CODE_USE_BEDROCK)"
 
 run_wrapper fallback-arn claude-personal mcp list
-check "claude-personal mcp list: runs outside tmux" "<missing>" "$(result tmux-argc)"
 check "claude-personal mcp list: claude gets only its own arguments" "mcp"$'\n'list "$(result claude-argv)"
 check "claude-personal mcp list: Bedrock environment stripped" "<unset>" "$(envval CLAUDE_CODE_USE_BEDROCK)"
 
@@ -241,10 +220,10 @@ personal_stripped() {
 }
 
 run_wrapper fallback-arn claude-personal --resume abc
-check "claude-personal, tmux: the pane strips every work variable the parent still holds" "" "$(personal_stripped)"
-check "claude-personal, tmux: a hand-set NuGet PAT reaches claude" "hand-set" "$(envval TEST_NUGET_PAT)"
-check "claude-personal, tmux: the launch line carries the inline flags" "1" "$(envval CLAUDE_CODE_NO_FLICKER)"
-check "claude-personal, tmux: the agent socket is stripped" "<unset>" "$(envval SSH_AUTH_SOCK)"
+check "claude-personal, interactive: every work variable the parent still holds is stripped" "" "$(personal_stripped)"
+check "claude-personal, interactive: a hand-set NuGet PAT reaches claude" "hand-set" "$(envval TEST_NUGET_PAT)"
+check "claude-personal, interactive: the launch line carries the inline flags" "1" "$(envval CLAUDE_CODE_NO_FLICKER)"
+check "claude-personal, interactive: the agent socket is stripped" "<unset>" "$(envval SSH_AUTH_SOCK)"
 
 run_wrapper fallback-arn claude-personal -p "say ok"
 check "claude-personal -p: every work variable stripped" "" "$(personal_stripped)"
@@ -260,7 +239,7 @@ rm -f "$tmp/out/"* "$home/.claudeenv"
 # shellcheck disable=SC2016 # $1 and $@ expand in the zsh child
 env -i HOME="$home" PATH="$tmp/bin:$PATH" WRAPPER_TEST_OUT="$tmp/out" AWS_PROFILE=hand-set TEST_NUGET_PAT=hand-set \
     zsh -f -c 'source "$1"; shift; "$@"' _ "$wrappers" claude-personal -p "say ok" > /dev/null 2>&1 || true
-check "claude-personal, no ~/.claudeenv: still runs" "$personal_direct"$'\n'-p$'\n'"say ok" "$(result claude-argv)"
+check "claude-personal, no ~/.claudeenv: still runs" "$personal_flags"$'\n'-p$'\n'"say ok" "$(result claude-argv)"
 check "claude-personal, no ~/.claudeenv: AWS_PROFILE still stripped, the NuGet PAT kept" "<unset> hand-set" \
     "$(envval AWS_PROFILE) $(envval TEST_NUGET_PAT)"
 
@@ -268,37 +247,25 @@ extra_env=(CLAUDECODE=1)
 run_wrapper fallback-arn claude-personal --resume abc
 check "claude-personal inside Claude Code: the plain binary, with only the caller's arguments" \
     --resume$'\n'abc "$(result claude-argv)"
-check "claude-personal inside Claude Code: no tmux" "<missing>" "$(result tmux-argc)"
+check "claude-personal inside Claude Code: no tmux" "<missing>" "$(result tmux-calls)"
 check "claude-personal inside Claude Code: the session's own environment" "hand-set" "$(envval AWS_PROFILE)"
 extra_env=()
 
 # --- claude(): scoped ~/.claudeenv and the work layer; the NuGet PAT is the shell's own
 run_wrapper fallback-arn claude --resume abc
-check "claude, tmux: the pane sources ~/.claudeenv" "fixture-model" "$(envval ANTHROPIC_MODEL)"
-check "claude, tmux: the parent shell is untouched" "<unset>" "$(result parent-model)"
-check "claude, tmux: no envchain call" "<missing>" "$(result envchain-calls)"
-check "claude, tmux: the shell's NuGet PAT reaches claude" "hand-set" "$(envval TEST_NUGET_PAT)"
-check "claude, tmux: the launch line carries the inline flags" "1" "$(envval CLAUDE_CODE_NO_FLICKER)"
-check "claude, tmux: the agent socket is stripped" "<unset>" "$(envval SSH_AUTH_SOCK)"
-check "claude, tmux: the pane starts in the caller's directory" "$caller_physical" "$(result claude-cwd)"
+check "claude, interactive: ~/.claudeenv is sourced for the call" "fixture-model" "$(envval ANTHROPIC_MODEL)"
+check "claude, interactive: the parent shell is untouched" "<unset>" "$(result parent-model)"
+check "claude, interactive: no envchain call" "<missing>" "$(result envchain-calls)"
+check "claude, interactive: the shell's NuGet PAT reaches claude" "hand-set" "$(envval TEST_NUGET_PAT)"
+check "claude, interactive: the launch line carries the inline flags" "1" "$(envval CLAUDE_CODE_NO_FLICKER)"
+check "claude, interactive: the agent socket is stripped" "<unset>" "$(envval SSH_AUTH_SOCK)"
+check "claude, interactive: starts in the caller's directory" "$caller_physical" "$(result claude-cwd)"
 
 run_wrapper fallback-arn claude-personal --resume abc
-check "claude-personal, tmux: the pane starts in the caller's directory" "$caller_physical" "$(result claude-cwd)"
-
-# A caller whose directory was deleted is refused before tmux starts.
-mkdir "$tmp/gone"
-cd "$tmp/gone"
-rmdir "$tmp/gone"
-for wrapper in claude claude-personal; do
-    run_wrapper fallback-arn "$wrapper" --resume abc
-    check "$wrapper, deleted caller directory: refuses before tmux" "<missing> <missing> 1" \
-        "$(result tmux-argc) $(result claude-argv) $(result rc)"
-    check "$wrapper, deleted caller directory: says why" "1" "$(grep -c 'no longer exists' "$tmp/out/stderr" || true)"
-done
-cd "$caller"
+check "claude-personal, interactive: starts in the caller's directory" "$caller_physical" "$(result claude-cwd)"
 
 run_wrapper fallback-arn claude -p "say ok"
-check "claude -p: the work layer and the fallback from ~/.claudeenv" "$work_direct"$'\n'-p$'\n'"say ok" \
+check "claude -p: the work layer and the fallback from ~/.claudeenv" "$work_flags"$'\n'-p$'\n'"say ok" \
     "$(result claude-argv)"
 check "claude -p: ~/.claudeenv is sourced for the call only" "fixture-model <unset>" \
     "$(envval ANTHROPIC_MODEL) $(result parent-model)"
@@ -328,7 +295,7 @@ rm -f "$tmp/out/"* "$home/.claudeenv"
 env -i HOME="$home" PATH="$tmp/bin:$PATH" WRAPPER_TEST_OUT="$tmp/out" zsh -f -c \
     'source "$1"; shift; "$@"; print -rn -- $? > "$WRAPPER_TEST_OUT/rc"' _ "$wrappers" claude --resume abc \
     > /dev/null 2> "$tmp/out/stderr" || true
-check "claude, no ~/.claudeenv: refuses tmux mode" "<missing> 1" "$(result claude-argv) $(result rc)"
+check "claude, no ~/.claudeenv: refuses a session" "<missing> 1" "$(result claude-argv) $(result rc)"
 check "claude, no ~/.claudeenv: names the remedy" "1" "$(grep -c 'hydrate.sh' "$tmp/out/stderr" || true)"
 rm -f "$tmp/out/"*
 # shellcheck disable=SC2016 # $1 and $@ expand in the zsh child
@@ -338,12 +305,12 @@ check "claude --version, no ~/.claudeenv: still runs, first-party" "--version <u
     "$(result claude-argv) $(envval CLAUDE_CODE_USE_BEDROCK)"
 check "claude --version, no ~/.claudeenv: warns" "1" "$(grep -c 'hydrate.sh' "$tmp/out/stderr" || true)"
 
-# check_refusals <fixture>: with the ~/.claudeenv written for <fixture> (the lines after it), each of claude's three
-# modes must refuse: claude never runs, the status is non-zero and stderr names hydrate.sh.
+# check_refusals <fixture>: with the ~/.claudeenv written for <fixture> (the lines after it), an interactive, a print
+# and a bare call must each refuse: claude never runs, the status is non-zero and stderr names hydrate.sh.
 check_refusals() {
     local fixture=$1 label mode_args
     shift
-    for mode_args in "tmux:--resume abc" "direct:-p ok" "bare:auth status"; do
+    for mode_args in "interactive:--resume abc" "print:-p ok" "bare:auth status"; do
         label=${mode_args%%:*}
         rm -f "$tmp/out/"*
         printf '%s\n' "$@" > "$home/.claudeenv"
@@ -354,9 +321,6 @@ check_refusals() {
         check "claude $label, $fixture: claude does not run, status non-zero" "<missing> 1" \
             "$(result claude-argv) $(result rc)"
         check "claude $label, $fixture: names the remedy" "1" "$(grep -c 'hydrate.sh' "$tmp/out/stderr" || true)"
-        if [[ $label == tmux ]]; then
-            check "claude tmux, $fixture: the pane stays open to show the error" "5" "$(result sleep-argv)"
-        fi
     done
 }
 
@@ -370,7 +334,7 @@ run_wrapper fallback-arn claude --resume abc
 check "claude inside Claude Code: the plain binary, with only the caller's arguments" --resume$'\n'abc \
     "$(result claude-argv)"
 check "claude inside Claude Code: no tmux and no envchain" "<missing> <missing>" \
-    "$(result tmux-argc) $(result envchain-calls)"
+    "$(result tmux-calls) $(result envchain-calls)"
 extra_env=()
 
 # --- no interactive shell gets the Bedrock environment; every shell gets the NuGet PAT
