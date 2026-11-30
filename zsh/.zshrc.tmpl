@@ -29,10 +29,9 @@ fpath=($HOME/.docker/completions $fpath)
 
 source $ZSH/oh-my-zsh.sh
 
-# Fixterms/CSI u key bindings for Ghostty (bare shell, no tmux).
+# Fixterms/CSI u key bindings for Ghostty.
 # Ghostty sends CSI u or xterm-modifyOtherKeys sequences for modified keys;
 # zsh has no native CSI u support so we bind them explicitly.
-# Inside tmux, extended-keys handles the translation instead.
 _zle_insert_newline() { LBUFFER+=$'\n'; }
 zle -N _zle_insert_newline
 bindkey '\e[27;2;13~'  _zle_insert_newline  # Shift+Enter  → newline (continuation)
@@ -269,16 +268,6 @@ bup() {
     # them, so the cache grows by hundreds of MB per upgrade without this.
     brew cleanup --prune=all
 }
-alias tk='tmux kill-session -a'
-ta() {
-    tmux attach -t "$@"
-}
-_ta() {
-    local -a sessions
-    sessions=(${(f)"$(tmux list-sessions -F '#S' 2>/dev/null)"})
-    compadd -a sessions
-}
-compdef _ta ta
 
 # fzf configuration (shell integration handled by OMZ fzf plugin)
 export FZF_DEFAULT_COMMAND='fd --type f --hidden --follow --exclude .git'

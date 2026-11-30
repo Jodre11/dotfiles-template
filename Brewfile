@@ -58,7 +58,6 @@ brew "glow"                     # Render markdown on the CLI
 brew "shellcheck"               # Shell script linter
 brew "starship"                 # Cross-shell prompt
 brew "thefuck"                  # Command correction
-brew "tmux"
 
 # --- Code review tooling ---
 brew "ruff"                     # Python linter (used by code-review:ruff-reviewer)
