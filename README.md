@@ -25,7 +25,6 @@ strategy for keeping sensitive values out of version control.
 | `scripts` | Datadog MCP wrapper (template) |
 | `ssh` | SSH config with agent socket (template) |
 | `starship` | Starship prompt theme |
-| `tmux` | tmux config with clipboard integration |
 | `vscode` | VS Code settings |
 | `zsh` | zsh config, Bedrock env vars, Oh My Zsh plugins (template) |
 
@@ -83,7 +82,7 @@ Bootstrap clones claude-settings into `~/.claude`, then stops once and asks you 
 Or just link specific packages:
 
 ```bash
-stow -v -t ~ zsh git ghostty starship tmux
+stow -v -t ~ zsh git ghostty starship
 ```
 
 ## Template Strategy
