@@ -289,13 +289,16 @@ run_hydrate "$d" ""
 check "an unrelated symlink at ~/.aws/config exits 1" 1 "$rc"
 check_match "an unrelated symlink at ~/.aws/config prints FAIL" "FAIL $d/home/.aws/config" "$out"
 
-# --- the Bedrock AWS profile and the default region are substituted
+# --- the default region is substituted; Bedrock placeholders no longer are
 d=$(new_fixture)
 only_zshrc "$d"
 printf '%s\n' 'BEDROCK_AWS_PROFILE=fx-profile' 'AWS_REGION=fx-region' >"$d/config.env"
 printf '%s\n' 'p=__BEDROCK_AWS_PROFILE__ r=__AWS_REGION__' >"$d/zsh/.zshrc.tmpl"
 run_hydrate "$d" ""
-check "__BEDROCK_AWS_PROFILE__ and __AWS_REGION__ are substituted" "p=fx-profile r=fx-region" "$(cat "$d/zsh/.zshrc")"
+check "__AWS_REGION__ is substituted and __BEDROCK_AWS_PROFILE__ is not" "p=__BEDROCK_AWS_PROFILE__ r=fx-region" \
+    "$(cat "$d/zsh/.zshrc")"
+check "hydrate.sh substitutes no Bedrock placeholder and writes no .claudeenv" "0" \
+    "$(grep -cE 'BEDROCK|claudeenv' "$repo_root/hydrate.sh" || true)"
 
 # --- summary
 echo ""

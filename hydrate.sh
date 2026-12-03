@@ -135,14 +135,9 @@ hydrate_simple() {
     content="${content//__DATADOG_MCP_SCRIPT__/${DATADOG_MCP_SCRIPT:-}}"
     content="${content//__DATADOG_SITE__/${DATADOG_SITE:-}}"
 
-    # bedrock
-    content="${content//__BEDROCK_REGION__/${BEDROCK_REGION:-}}"
-    content="${content//__BEDROCK_AWS_PROFILE__/${BEDROCK_AWS_PROFILE:-}}"
-    content="${content//__BEDROCK_DEFAULT_MODEL_ARN__/${BEDROCK_DEFAULT_MODEL_ARN:-}}"
-    content="${content//__BEDROCK_HAIKU_ARN__/${BEDROCK_HAIKU_ARN:-}}"
-    content="${content//__BEDROCK_SONNET_ARN__/${BEDROCK_SONNET_ARN:-}}"
-    content="${content//__BEDROCK_OPUS_ARN__/${BEDROCK_OPUS_ARN:-}}"
-    content="${content//__BEDROCK_OPUS_FALLBACK_ARNS__/${BEDROCK_OPUS_FALLBACK_ARNS:-}}"
+    # claude accounts (organisation IDs for the wrappers' account check; empty disables it)
+    content="${content//__CLAUDE_WORK_ORG_ID__/${CLAUDE_WORK_ORG_ID:-}}"
+    content="${content//__CLAUDE_PERSONAL_ORG_ID__/${CLAUDE_PERSONAL_ORG_ID:-}}"
 
     # aws
     content="${content//__SSO_START_URL__/${SSO_START_URL:-}}"
@@ -215,7 +210,6 @@ hydrate_simple "$SCRIPT_DIR/git/.gitconfig.tmpl"
 hydrate_simple "$SCRIPT_DIR/mcp/.mcp.json.tmpl"
 hydrate_simple "$SCRIPT_DIR/scripts/datadog-mcp.sh.tmpl"
 hydrate_simple "$SCRIPT_DIR/ssh/.ssh/config.tmpl"
-hydrate_simple "$SCRIPT_DIR/zsh/.claudeenv.tmpl"
 hydrate_simple "$SCRIPT_DIR/zsh/.zprofile.tmpl"
 hydrate_simple "$SCRIPT_DIR/zsh/.zshrc.tmpl"
 if [[ -n "${BW_BIN:-}" ]]; then
