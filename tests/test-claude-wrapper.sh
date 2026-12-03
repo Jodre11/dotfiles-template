@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tests for the claude() and claude-personal() wrappers in zsh/.zshrc.tmpl. Each case extracts the functions, runs a
-# wrapper under `zsh -f` with stub claude and tmux on PATH and a scratch HOME, and checks which arguments claude
-# received, that tmux was never called and whether claude-personal stripped the Bedrock environment.
+# wrapper under `zsh -f` with a stub claude on PATH and a scratch HOME, and checks which config directory and
+# arguments claude received, and that the account check refuses a sign-in from the wrong organisation.
 # Run: bash tests/test-claude-wrapper.sh
 set -euo pipefail
 
@@ -29,24 +29,40 @@ fi
 
 # A HOME holding a space proves the wrappers quote every path they pass on.
 home="$tmp/home dir"
-mkdir -p "$tmp/bin" "$home/.claude/scripts" "$tmp/out"
-printf '%s\n' '{}' >"$home/.claude/settings.work.json"
+work_dir="$home/.claude"
+personal_dir="$home/.claude-personal"
+stale_dir="$tmp/stale dir"
+mkdir -p "$tmp/bin" "$work_dir" "$personal_dir" "$stale_dir" "$tmp/out"
 
-# The wrappers must never call tmux; the stub only logs a call so a case can prove there was none.
-cat > "$tmp/bin/tmux" <<'EOF'
-#!/usr/bin/env bash
-printf '%s\n' "$*" >> "$WRAPPER_TEST_OUT/tmux-calls"
-EOF
-
-# The claude stub records its argv and, for each variable the cases inspect, its value or <unset>.
+# The claude stub logs every call, and records the argv, directory and inspected variables of the latest one. It
+# stands in for the sign-in store: a config directory is signed in to the organisation named in its `org` file.
+# `auth status` prints that organisation as the real command does, or fails with no file; `auth login` signs in to
+# WRAPPER_TEST_LOGIN_ORG, or fails when it is unset. WRAPPER_TEST_STATUS_RAW replaces the status output.
 cat > "$tmp/bin/claude" <<'EOF'
 #!/usr/bin/env bash
+printf '%s\n' "$*" >> "$WRAPPER_TEST_OUT/claude-calls"
 printf '%s\n' "$@" > "$WRAPPER_TEST_OUT/claude-argv"
 pwd -P > "$WRAPPER_TEST_OUT/claude-cwd"
-for name in CLAUDE_CODE_USE_BEDROCK AWS_REGION ANTHROPIC_MODEL AWS_PROFILE TEST_NUGET_PAT INDENTED_VAR \
-    CLAUDE_CODE_NO_FLICKER SSH_AUTH_SOCK; do
+for name in CLAUDE_CONFIG_DIR TEST_NUGET_PAT CLAUDE_CODE_NO_FLICKER SSH_AUTH_SOCK; do
     printf '%s=%s\n' "$name" "${!name-<unset>}"
 done > "$WRAPPER_TEST_OUT/claude-env"
+dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+if [[ "${1-} ${2-}" == "auth status" ]]; then
+    if [[ -n "${WRAPPER_TEST_STATUS_RAW-}" ]]; then
+        printf '%s\n' "$WRAPPER_TEST_STATUS_RAW"
+        exit 0
+    fi
+    if [[ ! -f "$dir/org" ]]; then
+        printf '%s\n' '{' '  "loggedIn": false' '}'
+        exit 1
+    fi
+    printf '%s\n' '{' '  "loggedIn": true,' "  \"orgId\": \"$(cat "$dir/org")\"," '  "orgName": "Fixture"' '}'
+elif [[ "${1-} ${2-}" == "auth login" ]]; then
+    if [[ -z "${WRAPPER_TEST_LOGIN_ORG-}" ]]; then
+        exit 1
+    fi
+    printf '%s\n' "$WRAPPER_TEST_LOGIN_ORG" > "$dir/org"
+fi
 EOF
 
 # The wrappers must never call envchain; the stub only logs a call so a case can prove there was none.
@@ -63,11 +79,15 @@ mkdir -p "$caller"
 cd "$caller"
 caller_physical=$(pwd -P)
 
-# Extract the wrappers, and the NuGet PAT export block once with a configured namespace and once with none.
-awk '/^claude-arg-mode\(\) \{$/,/^}$/; /^claude-work-vars\(\) \{$/,/^}$/;
+# Extract the wrappers, once with both organisation IDs hydrated and once with neither (the public seeds' state), and
+# the NuGet PAT export block once with a configured namespace and once with none.
+functions=$(awk '/^claude-arg-mode\(\) \{$/,/^}$/; /^claude-account-check\(\) \{$/,/^}$/;
     /^claude-launch-env\(\) \{$/,/^}$/;
-    /^claude\(\) \{$/,/^}$/; /^claude-personal\(\) \{$/,/^}$/' \
-    "$repo_root/zsh/.zshrc.tmpl" > "$tmp/wrappers.zsh"
+    /^claude\(\) \{$/,/^}$/; /^claude-personal\(\) \{$/,/^}$/' "$repo_root/zsh/.zshrc.tmpl")
+with_ids=${functions//__CLAUDE_WORK_ORG_ID__/org-work}
+printf '%s\n' "${with_ids//__CLAUDE_PERSONAL_ORG_ID__/org-personal}" > "$tmp/wrappers.zsh"
+no_ids=${functions//__CLAUDE_WORK_ORG_ID__/}
+printf '%s\n' "${no_ids//__CLAUDE_PERSONAL_ORG_ID__/}" > "$tmp/wrappers-noid.zsh"
 pat_block=$(awk '/^if \[\[ -n "__NUGET_NAMESPACE__" \]\]; then$/,/^fi$/' "$repo_root/zsh/.zshrc.tmpl")
 printf '%s\n' "${pat_block//__NUGET_NAMESPACE__/testns}" > "$tmp/pat.zsh"
 printf '%s\n' "${pat_block//__NUGET_NAMESPACE__/}" > "$tmp/pat-nons.zsh"
@@ -78,34 +98,42 @@ extra_env=()
 # Bash-tool shells.
 check "the wrappers and the PAT block call no _-prefixed function" "" \
     "$(grep -oE '^[[:space:]]+_[[:alnum:]_-]+' "$tmp/wrappers.zsh" "$tmp/pat.zsh" | tr -d '[:space:]' || true)"
-check "the argument classifier is extracted" "1" "$(grep -c '^claude-arg-mode() {$' "$tmp/wrappers.zsh" || true)"
+check "all five functions are extracted" "5" "$(grep -cE '^claude[a-z-]*\(\) \{$' "$tmp/wrappers.zsh" || true)"
+check "both organisation IDs are hydrated into the wrappers" "1 1 0" \
+    "$(grep -c "'org-work'" "$wrappers" || true) $(grep -c "'org-personal'" "$wrappers" || true) $(
+        grep -c '__CLAUDE_' "$wrappers" || true)"
 check "the NuGet PAT export block is extracted" "1" "$(grep -c 'envchain testns env' "$tmp/pat.zsh" || true)"
+check "the wrappers never mention tmux" "0" "$(grep -c tmux "$wrappers" || true)"
 
-# write_claudeenv <fallback>: write a scratch ~/.claudeenv shaped like the real one, plus a commented-out and an
-# indented export for the parser cases.
-write_claudeenv() {
-    printf '%s\n' '# Clean slate' 'unset ANTHROPIC_MODEL' 'export CLAUDE_CODE_USE_BEDROCK=1' \
-        'export AWS_REGION=fixture-region' "export ANTHROPIC_MODEL='fixture-model'" \
-        "export AWS_PROFILE='fixture-profile'" "export BEDROCK_OPUS_FALLBACK_ARNS=$1" '# export COMMENTED_OUT=1' \
-        '    export INDENTED_VAR=1' > "$home/.claudeenv"
+# sign_in <dir> <org>: sign <dir> in to <org>; an empty <org> signs it out.
+sign_in() {
+    if [[ -n "$2" ]]; then
+        printf '%s\n' "$2" > "$1/org"
+    else
+        rm -f "$1/org"
+    fi
 }
 
-# run_wrapper <fallback> <function> [arg...]: run <function> from $wrappers under `env -i` and zsh -f, so the
-# runner's own environment (CLAUDECODE, TMUX, a real *_NUGET_PAT) cannot leak in. The parent holds stale work
-# variables, as a shell started before the change would, and a hand-set NuGet PAT, as every shell now does; extra_env
-# adds more. Leaves tmux's calls, claude's argv and environment, envchain's calls, the wrapper's stderr and
-# exit status, and the parent shell's ANTHROPIC_MODEL after the call in $tmp/out.
+# reset_sign_ins: each directory signed in to its own account, and the stale directory to a third.
+reset_sign_ins() {
+    mkdir -p "$personal_dir"
+    sign_in "$work_dir" org-work
+    sign_in "$personal_dir" org-personal
+    sign_in "$stale_dir" org-stale
+}
+
+# run_wrapper <function> [arg...]: run <function> from $wrappers under `env -i` and zsh -f, so the runner's own
+# environment (CLAUDECODE, a real *_NUGET_PAT) cannot leak in. The parent holds a stale CLAUDE_CONFIG_DIR, as a shell
+# that exported one by hand would, a hand-set NuGet PAT, as every shell does, and the agent socket; extra_env adds
+# more. Leaves claude's calls, latest argv and environment, envchain's calls, the wrapper's stderr and its exit status
+# in $tmp/out.
 run_wrapper() {
-    local fallback=$1
-    shift
     rm -f "$tmp/out/"*
-    write_claudeenv "$fallback"
     # shellcheck disable=SC2016 # $1, $@ and $? expand in the zsh child
-    env -i HOME="$home" PATH="$tmp/bin:$PATH" WRAPPER_TEST_OUT="$tmp/out" CLAUDE_CODE_USE_BEDROCK=1 \
-        AWS_PROFILE=hand-set TEST_NUGET_PAT=hand-set SSH_AUTH_SOCK=/agent.sock \
+    env -i HOME="$home" PATH="$tmp/bin:$PATH" WRAPPER_TEST_OUT="$tmp/out" CLAUDE_CONFIG_DIR="$stale_dir" \
+        TEST_NUGET_PAT=hand-set SSH_AUTH_SOCK=/agent.sock \
         ${extra_env[@]+"${extra_env[@]}"} \
-        zsh -f -c 'source "$1"; shift; "$@"; print -rn -- $? > "$WRAPPER_TEST_OUT/rc"
-            print -rn -- "${ANTHROPIC_MODEL-<unset>}" > "$WRAPPER_TEST_OUT/parent-model"' \
+        zsh -f -c 'source "$1"; shift; "$@"; print -rn -- $? > "$WRAPPER_TEST_OUT/rc"' \
         _ "$wrappers" "$@" > /dev/null 2> "$tmp/out/stderr" || true
 }
 
@@ -119,243 +147,249 @@ envval() {
     if [[ -f "$tmp/out/claude-env" ]]; then sed -n "s/^$1=//p" "$tmp/out/claude-env"; else printf '<missing>'; fi
 }
 
+# stderr_has <text>: print 1 when the wrapper's stderr holds <text>, else 0.
+stderr_has() {
+    if grep -qF -- "$1" "$tmp/out/stderr"; then printf 1; else printf 0; fi
+}
+
 # shellcheck disable=SC2016 # the literal $(id) checks that an argument is never evaluated
 args=(--resume abc --fork-session -n "two words" "semi;colon" "it's" '$(id)')
 want_args=$(printf '%s\n' "${args[@]}")
 exclude=--exclude-dynamic-system-prompt-sections
-ws="$home/.claude/settings.work.json"
 # An interactive and a print or background run get the same flags.
-work_flags=$(printf '%s\n' --model opus --fallback-model=fallback-arn --settings "$ws" "$exclude")
-nofb_flags=$(printf '%s\n' --model opus --settings "$ws" "$exclude")
-personal_settings='{"disabledMcpjsonServers":["datadog"]}'
-personal_flags=$(printf '%s\n' --model opus --settings "$personal_settings" "$exclude")
+work_flags=$(printf '%s\n' --model opus "$exclude")
+work_line="--model opus $exclude"
+personal_flags=$work_flags
+personal_line=$work_line
+reset_sign_ins
 
-run_wrapper fallback-arn claude
+# --- claude(): the work account in ~/.claude
+run_wrapper claude
 check "claude, no arguments: claude gets only the wrapper's flags" "$work_flags" "$(result claude-argv)"
-check "claude, no arguments: no tmux" "<missing>" "$(result tmux-calls)"
+check "claude, no arguments: one account check, then the launch" "auth status"$'\n'"$work_line" \
+    "$(result claude-calls)"
+check "claude, no arguments: status zero and nothing on stderr" "0 " "$(result rc) $(result stderr)"
 
-run_wrapper fallback-arn claude "${args[@]}"
+run_wrapper claude "${args[@]}"
 check "claude, eight arguments: claude gets each argument intact" \
     "$work_flags"$'\n'"$want_args" "$(result claude-argv)"
 
-run_wrapper "" claude --resume abc
-check "claude, empty fallback: no --fallback-model and the next flag intact" \
-    "$nofb_flags"$'\n'--resume$'\n'abc "$(result claude-argv)"
-
-run_wrapper fallback-arn claude -n logs
+run_wrapper claude -n logs
 check "claude, a subcommand name as an option value: still gets the wrapper's flags" \
     "$work_flags"$'\n'-n$'\n'logs "$(result claude-argv)"
 
 wrong=()
 for sub in agents attach auth auto-mode doctor gateway import install kill logs mcp plugin plugins purge respawn rm \
     setup-token stop ultrareview update upgrade; do
-    run_wrapper fallback-arn claude "$sub" abc
-    if [[ "$(result claude-argv)" != "$sub"$'\n'abc ]]; then
+    run_wrapper claude "$sub" abc
+    if [[ "$(result claude-calls)" != "$sub abc" || "$(envval CLAUDE_CONFIG_DIR)" != "<unset>" ]]; then
         wrong+=("$sub")
     fi
 done
-check "claude, each subcommand first: runs with only its own arguments" "" "${wrong[*]}"
+check "claude, each subcommand first: one call with only its own arguments, in ~/.claude" "" "${wrong[*]}"
 
 wrong=()
 for flag in -h --help -v --version; do
-    run_wrapper fallback-arn claude --resume abc "$flag"
-    if [[ "$(result claude-argv)" != --resume$'\n'abc$'\n'"$flag" ]]; then
+    run_wrapper claude --resume abc "$flag"
+    if [[ "$(result claude-calls)" != "--resume abc $flag" ]]; then
         wrong+=("$flag")
     fi
 done
-check "claude, help or version anywhere: runs with only its own arguments" "" "${wrong[*]}"
+check "claude, help or version anywhere: one call with only its own arguments" "" "${wrong[*]}"
 
 wrong=()
 for flag in -p --print --bg --background; do
-    run_wrapper fallback-arn claude --resume abc "$flag"
+    run_wrapper claude --resume abc "$flag"
     if [[ "$(result claude-argv)" != "$work_flags"$'\n'--resume$'\n'abc$'\n'"$flag" ]]; then
         wrong+=("$flag")
     fi
 done
 check "claude, print or background anywhere: runs with the wrapper's flags" "" "${wrong[*]}"
 
-run_wrapper "" claude -p "say ok"
-check "claude -p, empty fallback: no --fallback-model and the prompt intact" \
-    "$nofb_flags"$'\n'-p$'\n'"say ok" "$(result claude-argv)"
-
-run_wrapper fallback-arn claude-personal "${args[@]}"
-check "claude-personal, eight arguments: claude gets each argument intact" \
-    "$personal_flags"$'\n'"$want_args" "$(result claude-argv)"
-check "claude-personal, eight arguments: Bedrock environment stripped" "<unset>" "$(envval CLAUDE_CODE_USE_BEDROCK)"
-check "claude-personal, eight arguments: no tmux" "<missing>" "$(result tmux-calls)"
-
-run_wrapper fallback-arn claude-personal --resume abc -p "say ok"
-check "claude-personal -p: claude gets the wrapper's flags and each argument" \
-    "$personal_flags"$'\n'--resume$'\n'abc$'\n'-p$'\n'"say ok" "$(result claude-argv)"
-check "claude-personal -p: Bedrock environment stripped" "<unset>" "$(envval CLAUDE_CODE_USE_BEDROCK)"
-
-run_wrapper fallback-arn claude-personal mcp list
-check "claude-personal mcp list: claude gets only its own arguments" "mcp"$'\n'list "$(result claude-argv)"
-check "claude-personal mcp list: Bedrock environment stripped" "<unset>" "$(envval CLAUDE_CODE_USE_BEDROCK)"
-
-# --- the strip list is derived from ~/.claudeenv
-write_claudeenv fallback-arn
-# shellcheck disable=SC2016 # reply expands in the zsh child
-got=$(env -i HOME="$home" PATH="$tmp/bin:$PATH" TEST_NUGET_PAT=x OTHER_NUGET_PAT=y \
-    zsh -f -c 'source "$1"; claude-work-vars; print -l -- ${(o)reply}' _ "$wrappers")
-check "claude-work-vars: every exported name and AWS_PROFILE, once, nothing commented out, no *_NUGET_PAT" \
-    "$(printf '%s\n' ANTHROPIC_MODEL AWS_PROFILE AWS_REGION BEDROCK_OPUS_FALLBACK_ARNS CLAUDE_CODE_USE_BEDROCK \
-        INDENTED_VAR)" "$got"
-
-rm -f "$home/.claudeenv"
-# shellcheck disable=SC2016 # reply expands in the zsh child
-got=$(env -i HOME="$home" PATH="$tmp/bin:$PATH" \
-    zsh -f -c 'source "$1"; claude-work-vars; print -l -- ${(o)reply}' _ "$wrappers")
-check "claude-work-vars, no ~/.claudeenv: AWS_PROFILE and CLAUDE_CODE_USE_BEDROCK still included" \
-    "$(printf '%s\n' AWS_PROFILE CLAUDE_CODE_USE_BEDROCK)" "$got"
-write_claudeenv fallback-arn
-
-# personal_stripped: print the work variables claude still saw, or nothing when every one was stripped.
-personal_stripped() {
-    local name left=""
-    for name in CLAUDE_CODE_USE_BEDROCK AWS_REGION ANTHROPIC_MODEL AWS_PROFILE INDENTED_VAR; do
-        [[ "$(envval "$name")" == "<unset>" ]] || left+=" $name"
-    done
-    printf '%s' "$left"
-}
-
-run_wrapper fallback-arn claude-personal --resume abc
-check "claude-personal, interactive: every work variable the parent still holds is stripped" "" "$(personal_stripped)"
-check "claude-personal, interactive: a hand-set NuGet PAT reaches claude" "hand-set" "$(envval TEST_NUGET_PAT)"
-check "claude-personal, interactive: the launch line carries the inline flags" "1" "$(envval CLAUDE_CODE_NO_FLICKER)"
-check "claude-personal, interactive: the agent socket is stripped" "<unset>" "$(envval SSH_AUTH_SOCK)"
-
-run_wrapper fallback-arn claude-personal -p "say ok"
-check "claude-personal -p: every work variable stripped" "" "$(personal_stripped)"
-check "claude-personal -p: a hand-set NuGet PAT reaches claude" "hand-set" "$(envval TEST_NUGET_PAT)"
-check "claude-personal -p: the launch line carries the inline flags" "1" "$(envval CLAUDE_CODE_NO_FLICKER)"
-check "claude-personal -p: the agent socket is stripped" "<unset>" "$(envval SSH_AUTH_SOCK)"
-
-run_wrapper fallback-arn claude-personal mcp list
-check "claude-personal mcp list: every work variable stripped" "" "$(personal_stripped)"
-check "claude-personal mcp list: a hand-set NuGet PAT reaches claude" "hand-set" "$(envval TEST_NUGET_PAT)"
-
-rm -f "$tmp/out/"* "$home/.claudeenv"
-# shellcheck disable=SC2016 # $1 and $@ expand in the zsh child
-env -i HOME="$home" PATH="$tmp/bin:$PATH" WRAPPER_TEST_OUT="$tmp/out" AWS_PROFILE=hand-set TEST_NUGET_PAT=hand-set \
-    zsh -f -c 'source "$1"; shift; "$@"' _ "$wrappers" claude-personal -p "say ok" > /dev/null 2>&1 || true
-check "claude-personal, no ~/.claudeenv: still runs" "$personal_flags"$'\n'-p$'\n'"say ok" "$(result claude-argv)"
-check "claude-personal, no ~/.claudeenv: AWS_PROFILE still stripped, the NuGet PAT kept" "<unset> hand-set" \
-    "$(envval AWS_PROFILE) $(envval TEST_NUGET_PAT)"
-
-extra_env=(CLAUDECODE=1)
-run_wrapper fallback-arn claude-personal --resume abc
-check "claude-personal inside Claude Code: the plain binary, with only the caller's arguments" \
-    --resume$'\n'abc "$(result claude-argv)"
-check "claude-personal inside Claude Code: no tmux" "<missing>" "$(result tmux-calls)"
-check "claude-personal inside Claude Code: the session's own environment" "hand-set" "$(envval AWS_PROFILE)"
-extra_env=()
-
-# --- claude(): scoped ~/.claudeenv and the work layer; the NuGet PAT is the shell's own
-run_wrapper fallback-arn claude --resume abc
-check "claude, interactive: ~/.claudeenv is sourced for the call" "fixture-model" "$(envval ANTHROPIC_MODEL)"
-check "claude, interactive: the parent shell is untouched" "<unset>" "$(result parent-model)"
+run_wrapper claude --resume abc
+check "claude, interactive: a stale CLAUDE_CONFIG_DIR is dropped" "<unset>" "$(envval CLAUDE_CONFIG_DIR)"
 check "claude, interactive: no envchain call" "<missing>" "$(result envchain-calls)"
 check "claude, interactive: the shell's NuGet PAT reaches claude" "hand-set" "$(envval TEST_NUGET_PAT)"
 check "claude, interactive: the launch line carries the inline flags" "1" "$(envval CLAUDE_CODE_NO_FLICKER)"
 check "claude, interactive: the agent socket is stripped" "<unset>" "$(envval SSH_AUTH_SOCK)"
 check "claude, interactive: starts in the caller's directory" "$caller_physical" "$(result claude-cwd)"
 
-run_wrapper fallback-arn claude-personal --resume abc
-check "claude-personal, interactive: starts in the caller's directory" "$caller_physical" "$(result claude-cwd)"
+run_wrapper claude -p "say ok"
+check "claude -p: the wrapper's flags and the prompt intact" "$work_flags"$'\n'-p$'\n'"say ok" "$(result claude-argv)"
+check "claude -p: carries the inline flags, without the agent socket" "1 <unset>" \
+    "$(envval CLAUDE_CODE_NO_FLICKER) $(envval SSH_AUTH_SOCK)"
 
-run_wrapper fallback-arn claude -p "say ok"
-check "claude -p: the work layer and the fallback from ~/.claudeenv" "$work_flags"$'\n'-p$'\n'"say ok" \
-    "$(result claude-argv)"
-check "claude -p: ~/.claudeenv is sourced for the call only" "fixture-model <unset>" \
-    "$(envval ANTHROPIC_MODEL) $(result parent-model)"
-check "claude -p: no envchain call" "<missing>" "$(result envchain-calls)"
-check "claude -p: the agent socket is stripped" "<unset>" "$(envval SSH_AUTH_SOCK)"
-check "claude -p: the shell's NuGet PAT reaches claude" "hand-set" "$(envval TEST_NUGET_PAT)"
 
-run_wrapper fallback-arn claude auth status
-check "claude auth status: bare, with no work layer" "auth"$'\n'status "$(result claude-argv)"
-check "claude auth status: ~/.claudeenv is sourced for the call only" "fixture-model <unset>" \
-    "$(envval ANTHROPIC_MODEL) $(result parent-model)"
-check "claude auth status: no envchain" "<missing>" "$(result envchain-calls)"
-
-rm "$home/.claude/settings.work.json"
+# --- claude(): the account check
+sign_in "$work_dir" org-personal
 for flags in "--resume abc" "-p ok"; do
     # shellcheck disable=SC2086 # split into the wrapper's arguments on purpose
-    run_wrapper fallback-arn claude $flags
-    check "claude $flags, no work layer: refuses" "<missing> 1" "$(result claude-argv) $(result rc)"
-    check "claude $flags, no work layer: names the remedy" "1" \
-        "$(grep -c 'apply-settings.sh' "$tmp/out/stderr" || true)"
+    run_wrapper claude $flags
+    check "claude $flags, ~/.claude signed in to another organisation: refuses before any launch" "auth status 1" \
+        "$(result claude-calls) $(result rc)"
+    check "claude $flags, another organisation: names both organisations and the remedy" "1 1 1" \
+        "$(stderr_has 'organisation org-personal') $(stderr_has 'expected org-work') $(
+            stderr_has "run 'claude auth login'")"
 done
-printf '%s\n' '{}' > "$home/.claude/settings.work.json"
+run_wrapper claude auth status
+check "claude auth status, another organisation: a bare call still runs" "auth status 0" \
+    "$(result claude-calls) $(result rc)"
 
-# run_wrapper always writes ~/.claudeenv, so this case runs by hand.
-rm -f "$tmp/out/"* "$home/.claudeenv"
-# shellcheck disable=SC2016 # $1, $@ and $? expand in the zsh child
-env -i HOME="$home" PATH="$tmp/bin:$PATH" WRAPPER_TEST_OUT="$tmp/out" zsh -f -c \
-    'source "$1"; shift; "$@"; print -rn -- $? > "$WRAPPER_TEST_OUT/rc"' _ "$wrappers" claude --resume abc \
-    > /dev/null 2> "$tmp/out/stderr" || true
-check "claude, no ~/.claudeenv: refuses a session" "<missing> 1" "$(result claude-argv) $(result rc)"
-check "claude, no ~/.claudeenv: names the remedy" "1" "$(grep -c 'hydrate.sh' "$tmp/out/stderr" || true)"
-rm -f "$tmp/out/"*
-# shellcheck disable=SC2016 # $1 and $@ expand in the zsh child
-env -i HOME="$home" PATH="$tmp/bin:$PATH" WRAPPER_TEST_OUT="$tmp/out" zsh -f -c \
-    'source "$1"; shift; "$@"' _ "$wrappers" claude --version > /dev/null 2> "$tmp/out/stderr" || true
-check "claude --version, no ~/.claudeenv: still runs, first-party" "--version <unset>" \
-    "$(result claude-argv) $(envval CLAUDE_CODE_USE_BEDROCK)"
-check "claude --version, no ~/.claudeenv: warns" "1" "$(grep -c 'hydrate.sh' "$tmp/out/stderr" || true)"
+sign_in "$work_dir" ""
+extra_env=(WRAPPER_TEST_LOGIN_ORG=org-work)
+run_wrapper claude -p "say ok"
+check "claude -p, signed out: signs in, checks the account, then launches" \
+    "auth status"$'\n'"auth login"$'\n'"auth status"$'\n'"$work_line -p say ok" "$(result claude-calls)"
+check "claude -p, signed out: says a sign-in is needed" "1" "$(stderr_has 'sign-in required')"
 
-# check_refusals <fixture>: with the ~/.claudeenv written for <fixture> (the lines after it), an interactive, a print
-# and a bare call must each refuse: claude never runs, the status is non-zero and stderr names hydrate.sh.
-check_refusals() {
-    local fixture=$1 label mode_args
-    shift
-    for mode_args in "interactive:--resume abc" "print:-p ok" "bare:auth status"; do
-        label=${mode_args%%:*}
-        rm -f "$tmp/out/"*
-        printf '%s\n' "$@" > "$home/.claudeenv"
-        # shellcheck disable=SC2016,SC2086 # $1, $@ and $? expand in the zsh child; the arguments split on purpose
-        env -i HOME="$home" PATH="$tmp/bin:$PATH" WRAPPER_TEST_OUT="$tmp/out" zsh -f -c \
-            'source "$1"; shift; "$@"; print -rn -- $? > "$WRAPPER_TEST_OUT/rc"' _ "$wrappers" claude \
-            ${mode_args#*:} > /dev/null 2> "$tmp/out/stderr" || true
-        check "claude $label, $fixture: claude does not run, status non-zero" "<missing> 1" \
-            "$(result claude-argv) $(result rc)"
-        check "claude $label, $fixture: names the remedy" "1" "$(grep -c 'hydrate.sh' "$tmp/out/stderr" || true)"
-    done
-}
+sign_in "$work_dir" ""
+extra_env=(WRAPPER_TEST_LOGIN_ORG=org-personal)
+run_wrapper claude -p "say ok"
+check "claude -p, signed out, then signed in to another organisation: refuses" \
+    "auth status"$'\n'"auth login"$'\n'"auth status 1" "$(result claude-calls) $(result rc)"
 
-check_refusals "an unparseable ~/.claudeenv" 'export CLAUDE_CODE_USE_BEDROCK=1' 'if [[ '
-check_refusals "a ~/.claudeenv without CLAUDE_CODE_USE_BEDROCK=1" '# Clean slate' 'export AWS_REGION=fixture-region'
-check_refusals "a ~/.claudeenv with CLAUDE_CODE_USE_BEDROCK=0" 'export CLAUDE_CODE_USE_BEDROCK=0'
-write_claudeenv fallback-arn
+sign_in "$work_dir" ""
+extra_env=()
+run_wrapper claude -p "say ok"
+check "claude -p, signed out and the sign-in fails: no launch, status non-zero" \
+    "auth status"$'\n'"auth login 1" "$(result claude-calls) $(result rc)"
 
-extra_env=(CLAUDECODE=1)
-run_wrapper fallback-arn claude --resume abc
-check "claude inside Claude Code: the plain binary, with only the caller's arguments" --resume$'\n'abc \
-    "$(result claude-argv)"
-check "claude inside Claude Code: no tmux and no envchain" "<missing> <missing>" \
-    "$(result tmux-calls) $(result envchain-calls)"
+sign_in "$work_dir" org-work
+extra_env=(WRAPPER_TEST_STATUS_RAW="Logged in as someone")
+run_wrapper claude --resume abc
+check "claude, a status with no organisation: launches" "$work_flags"$'\n'--resume$'\n'abc "$(result claude-argv)"
+check "claude, a status with no organisation: warns that the account is unchecked" "1" \
+    "$(stderr_has 'the account is not checked')"
 extra_env=()
 
-# --- no interactive shell gets the Bedrock environment; every shell gets the NuGet PAT
+# With no organisation ID hydrated (the public seeds), any account passes but a failed sign-in still stops the launch.
+wrappers="$tmp/wrappers-noid.zsh"
+sign_in "$work_dir" org-anything
+run_wrapper claude --resume abc
+check "claude, no organisation ID configured: any account launches, silently" \
+    "auth status"$'\n'"$work_line --resume abc 0 " "$(result claude-calls) $(result rc) $(result stderr)"
+sign_in "$work_dir" ""
+run_wrapper claude --resume abc
+check "claude, no organisation ID configured, sign-in fails: no launch" \
+    "auth status"$'\n'"auth login 1" "$(result claude-calls) $(result rc)"
+sign_in "$personal_dir" org-anything
+run_wrapper claude-personal --resume abc
+check "claude-personal, no organisation ID configured: any account launches" \
+    "auth status"$'\n'"$personal_line --resume abc 0" "$(result claude-calls) $(result rc)"
+wrappers="$tmp/wrappers.zsh"
+reset_sign_ins
+
+extra_env=(CLAUDECODE=1)
+sign_in "$work_dir" org-personal
+run_wrapper claude --resume abc
+check "claude inside Claude Code: the plain binary, one call, no account check" "--resume abc" \
+    "$(result claude-calls)"
+check "claude inside Claude Code: the session's own config directory" "$stale_dir" "$(envval CLAUDE_CONFIG_DIR)"
+check "claude inside Claude Code: no envchain" "<missing>" "$(result envchain-calls)"
+extra_env=()
+reset_sign_ins
+
+# --- claude-personal(): the personal account in ~/.claude-personal
+run_wrapper claude-personal "${args[@]}"
+check "claude-personal, eight arguments: claude gets each argument intact" \
+    "$personal_flags"$'\n'"$want_args" "$(result claude-argv)"
+check "claude-personal, eight arguments: its own config directory, over a stale one" "$personal_dir" \
+    "$(envval CLAUDE_CONFIG_DIR)"
+check "claude-personal, eight arguments: status zero and nothing on stderr" "0 " "$(result rc) $(result stderr)"
+
+run_wrapper claude-personal --resume abc
+check "claude-personal, interactive: one account check, then the launch" \
+    "auth status"$'\n'"$personal_line --resume abc" "$(result claude-calls)"
+check "claude-personal, interactive: a hand-set NuGet PAT reaches claude" "hand-set" "$(envval TEST_NUGET_PAT)"
+check "claude-personal, interactive: the launch line carries the inline flags" "1" "$(envval CLAUDE_CODE_NO_FLICKER)"
+check "claude-personal, interactive: the agent socket is stripped" "<unset>" "$(envval SSH_AUTH_SOCK)"
+check "claude-personal, interactive: starts in the caller's directory" "$caller_physical" "$(result claude-cwd)"
+
+run_wrapper claude-personal --resume abc -p "say ok"
+check "claude-personal -p: claude gets the wrapper's flags and each argument" \
+    "$personal_flags"$'\n'--resume$'\n'abc$'\n'-p$'\n'"say ok" "$(result claude-argv)"
+check "claude-personal -p: its own config directory" "$personal_dir" "$(envval CLAUDE_CONFIG_DIR)"
+
+run_wrapper claude-personal mcp list
+check "claude-personal mcp list: one call with only its own arguments" "mcp list" "$(result claude-calls)"
+check "claude-personal mcp list: its own config directory" "$personal_dir" "$(envval CLAUDE_CONFIG_DIR)"
+
+
+sign_in "$personal_dir" org-work
+run_wrapper claude-personal --resume abc
+check "claude-personal, signed in to the work organisation: refuses before any launch" "auth status 1" \
+    "$(result claude-calls) $(result rc)"
+check "claude-personal, the work organisation: names both organisations and the remedy" "1 1 1" \
+    "$(stderr_has 'organisation org-work') $(stderr_has 'expected org-personal') $(
+        stderr_has "run 'claude-personal auth login'")"
+
+sign_in "$personal_dir" ""
+extra_env=(WRAPPER_TEST_LOGIN_ORG=org-personal)
+run_wrapper claude-personal -p "say ok"
+check "claude-personal -p, signed out: signs in, checks the account, then launches" \
+    "auth status"$'\n'"auth login"$'\n'"auth status"$'\n'"$personal_line -p say ok" "$(result claude-calls)"
+check "claude-personal -p, signed out: the sign-in lands in its own directory, not ~/.claude" \
+    "org-personal org-work" "$(cat "$personal_dir/org") $(cat "$work_dir/org")"
+extra_env=()
+
+cd "$home"
+run_wrapper claude-personal --resume abc
+check "claude-personal in the home directory: warns that the work settings apply as project settings" "1 1" \
+    "$(stderr_has 'started in the home directory') $(stderr_has 'settings.json is read as project')"
+check "claude-personal in the home directory: still launches, after the account check" \
+    "auth status"$'\n'"$personal_line --resume abc 0" "$(result claude-calls) $(result rc)"
+run_wrapper claude-personal mcp list
+check "claude-personal mcp list in the home directory: a bare call is not warned" "mcp list 0 " \
+    "$(result claude-calls) $(result rc) $(result stderr)"
+run_wrapper claude --resume abc
+check "claude in the home directory: no warning, ~/.claude is its own account's" "0 " \
+    "$(result rc) $(result stderr)"
+mkdir -p "$home/sub"
+cd "$home/sub"
+run_wrapper claude-personal --resume abc
+check "claude-personal below the home directory: no warning" "0 " "$(result rc) $(result stderr)"
+cd "$caller"
+
+rm -rf "$personal_dir"
+for flags in "--resume abc" "-p ok" "auth login"; do
+    # shellcheck disable=SC2086 # split into the wrapper's arguments on purpose
+    run_wrapper claude-personal $flags
+    check "claude-personal $flags, no ~/.claude-personal: refuses without running claude" "<missing> 1" \
+        "$(result claude-calls) $(result rc)"
+    check "claude-personal $flags, no ~/.claude-personal: names the remedy" "1 1" \
+        "$(stderr_has 'mkdir -m 700 ~/.claude-personal') $(stderr_has 'apply-settings.sh')"
+done
+check "claude-personal, no ~/.claude-personal: the directory is not created" "0" \
+    "$(find "$home" -name .claude-personal | wc -l | tr -d '[:space:]')"
+reset_sign_ins
+
+extra_env=(CLAUDECODE=1)
+rm -rf "$personal_dir"
+run_wrapper claude-personal --resume abc
+check "claude-personal inside Claude Code: the plain binary, one call, no account or directory check" \
+    "--resume abc" "$(result claude-calls)"
+check "claude-personal inside Claude Code: the session's own config directory" "$stale_dir" \
+    "$(envval CLAUDE_CONFIG_DIR)"
+extra_env=()
+reset_sign_ins
+
+# --- .zshrc holds no Bedrock launch path; every shell gets the NuGet PAT
 zshrc="$repo_root/zsh/.zshrc.tmpl"
-claudeenv_tmpl="$repo_root/zsh/.claudeenv.tmpl"
-neutral='CLAUDE_CODE_NO_FLICKER|ENABLE_TOOL_SEARCH|ENABLE_PROMPT_CACHING_1H|CLAUDE_CODE_SUBPROCESS_ENV_SCRUB'
-neutral+='|CLAUDE_CODE_PACKAGE_MANAGER_AUTO_UPDATE|CLAUDE_CODE_WORKFLOWS|CLAUDE_CODE_ENABLE_AUTO_MODE'
-neutral+='|ENABLE_LSP_TOOL'
-check ".zshrc sources ~/.claudeenv nowhere outside claude()" "0" \
-    "$(grep -cE '^\[ -f "\$HOME/\.claudeenv" \]' "$zshrc" || true)"
+check ".zshrc names no Bedrock environment, work settings layer, SSO preflight or strip list" "0" \
+    "$(grep -cE 'claudeenv|BEDROCK|settings\.work\.json|aws-sso-preflight|claude-work-vars' "$zshrc" || true)"
+check ".zshrc takes each organisation ID from config.env, once" "1 1" \
+    "$(grep -c '__CLAUDE_WORK_ORG_ID__' "$zshrc" || true) $(grep -c '__CLAUDE_PERSONAL_ORG_ID__' "$zshrc" || true)"
+check "hydrate.sh substitutes both organisation IDs" "2" \
+    "$(grep -cE '__CLAUDE_(WORK|PERSONAL)_ORG_ID__/\$\{CLAUDE_(WORK|PERSONAL)_ORG_ID:-\}' "$repo_root/hydrate.sh" ||
+        true)"
 check ".zshrc exports the NuGet PAT from envchain, quoted" "1 0" \
     "$(grep -cE 'envchain __NUGET_NAMESPACE__ env' "$zshrc" || true) $(grep -cF 'export $(envchain' "$zshrc" || true)"
 check ".zshrc wraps no dotnet or jb in envchain" "0" \
     "$(grep -cE '^(dotnet|jb)\(\) \{|^    (dotnet|jb)\(\) \{' "$zshrc" || true)"
 check ".zshrc takes AWS_REGION from config.env" "1" \
     "$(grep -cxF "export AWS_REGION='__AWS_REGION__'" "$zshrc" || true)"
-check ".claudeenv carries no provider-neutral flag" "0" "$(grep -cE "$neutral" "$claudeenv_tmpl" || true)"
-check ".claudeenv exports the Bedrock AWS profile" "1" \
-    "$(grep -cxF "export AWS_PROFILE='__BEDROCK_AWS_PROFILE__'" "$claudeenv_tmpl" || true)"
-check "every .claudeenv line is a comment, an unset or an export NAME=" "" \
-    "$(grep -vE '^(#.*|unset [A-Za-z_][A-Za-z0-9_]*|export [A-Za-z_][A-Za-z0-9_]*=.*)?$' "$claudeenv_tmpl" || true)"
+check "the Bedrock environment template is gone" "<absent>" \
+    "$(if [[ -e "$repo_root/zsh/.claudeenv.tmpl" ]]; then printf present; else printf '<absent>'; fi)"
 
 # --- the NuGet PAT export block
 # Its stub prints a PAT with a space in its value, a second PAT, and two lines that are not PATs.

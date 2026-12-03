@@ -63,24 +63,42 @@ run `./hydrate.sh`, and commit the `.tmpl`: a direct edit to the generated file 
 lost on the next hydrate. Stowed files with no `.tmpl` are symlinks, so editing
 them in `~` changes this repo.
 
+## Claude Code accounts
+
+Claude Code runs on two claude.ai accounts, one config directory each: work in `~/.claude` (shared with the desktop
+app) and personal in `~/.claude-personal`. Nothing here configures a cloud provider such as Bedrock; add nothing that
+depends on one.
+
+`config.env` holds each account's organisation ID (`CLAUDE_WORK_ORG_ID`, `CLAUDE_PERSONAL_ORG_ID`), which
+`hydrate.sh` substitutes into the wrappers. They are account identifiers: they belong in `config.env` only, never in
+another tracked file. Left empty, the wrappers check no organisation.
+
 ## Claude Code wrappers
 
-`claude()` and `claude-personal()` in `zsh/.zshrc.tmpl` are a contract with `~/.claude`; the README's "Two providers
+`claude()` and `claude-personal()` in `zsh/.zshrc.tmpl` are a contract with `~/.claude`; the README's "Two accounts
 side by side" describes them for users. When editing them, keep these true:
 
-- Work-only values reach only the `claude` process: `~/.claudeenv` is sourced in its subshell, never in
-  an interactive shell, and work settings go in `~/.claude/settings.work.json`, never in the shared `settings.json`.
-- `claude` fails closed: it does not launch when `~/.claudeenv` is missing, does not load or does not set
-  `CLAUDE_CODE_USE_BEDROCK=1`, or when `settings.work.json` is missing.
-- `claude-personal` strips every name `~/.claudeenv` exports (`claude-work-vars` reads them from the file), plus
-  `AWS_PROFILE` and `CLAUDE_CODE_USE_BEDROCK`.
+- The config directory is the account. `claude` drops any `CLAUDE_CONFIG_DIR` from the shell, so it always runs
+  `~/.claude`; `claude-personal` sets it to `~/.claude-personal` in every mode, bare calls included, and refuses when
+  that directory is absent (it never creates it).
+- Work-only settings live in `~/.claude/settings.json`; what a personal session must not get is removed by
+  `~/.claude`'s `settings.personal.overlay.json.tmpl`, not by the wrapper. Neither wrapper passes `--settings` or
+  strips variables; the NuGet PAT reaches both.
+- The account check runs before every launch that is not bare (`claude-account-check`): no sign-in means
+  `claude auth login` first, and a sign-in whose `orgId` differs from the hydrated organisation ID refuses the launch.
+  An empty ID or an unreadable status launches (the second with a warning), so the wrappers work unconfigured.
+- `claude-personal` warns, and still launches, when a session starts in exactly `$HOME`: Claude Code reads
+  `~/.claude/settings.json` there as project settings, which outrank the personal account's. Bare calls are not warned.
 - Both run plain `command claude` when `CLAUDECODE` is set: Claude Code's shell snapshot carries the functions into
-  its Bash tool, where the session's own environment decides.
+  its Bash tool, where the session's own environment decides. The snapshot drops functions whose names start with
+  `_`, so no helper may be named that way.
+- `env` options precede assignments: a `-u NAME` after a `NAME=value` word is taken as the command.
 - Flags Claude Code reads before settings load go in `claude-launch-env`, which both share, with `-u SSH_AUTH_SOCK`
   first: the agent socket stays out of Claude Code (ssh finds it through `IdentityAgent`).
 - Neither wrapper starts tmux: a session runs in the calling terminal, and Claude Code titles it itself.
-- A caller's `--settings` replaces the wrapper's (Claude Code keeps the last); the README documents the workaround.
-- A `~/.claude` script the wrappers call is a cross-repo dependency: name it in the README.
+- A `~/.claude` script the wrappers call or name is a cross-repo dependency: name it in the README.
+  `claude-personal` names `scripts/apply-settings.sh` in its refusal.
+- `tests/test-claude-wrapper.sh` covers all of the above; run it after any change to the wrappers.
 
 ## SSH Keys
 
@@ -99,6 +117,6 @@ If `origin` is the upstream `dotfiles-template` repository rather than your
 private copy, this checkout is the public seed: change it by PR only and land
 nothing personal, organisation-specific or machine-specific. Before opening a
 PR, run the checks CI runs: `bash tests/test-hydrate.sh`,
-`bash tests/test-git-guards.sh`, `bash tests/test-pre-push.sh`,
+`bash tests/test-claude-wrapper.sh`, `bash tests/test-git-guards.sh`, `bash tests/test-pre-push.sh`,
 `bash tests/test-history-push.sh`, `bash tests/test-output-ignore-check.sh`, and
 `shellcheck --severity=warning` over the shell scripts (a Key Rule above).

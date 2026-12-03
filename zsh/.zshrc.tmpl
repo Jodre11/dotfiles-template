@@ -93,20 +93,32 @@ claude-arg-mode() {
     done
 }
 
-# Set reply to the variables a personal session must not inherit: every name ~/.claudeenv exports, AWS_PROFILE and
-# CLAUDE_CODE_USE_BEDROCK (any of these may have been exported by hand).
-claude-work-vars() {
-    reply=()
-    local line re='^[[:space:]]*export[[:space:]]+([A-Za-z_][A-Za-z0-9_]*)='
-    if [[ -r $HOME/.claudeenv ]]; then
-        while IFS= read -r line; do
-            if [[ $line =~ $re ]]; then
-                reply+=("$match[1]")
-            fi
-        done < "$HOME/.claudeenv"
+# Check that the sign-in a launch will use is the expected account. $1 names the wrapper, $2 is the expected
+# organisation ID (empty: any account passes) and the remaining words are the env arguments that select the config
+# directory. With no stored sign-in it signs in first, so a print run does not stall on the browser redirect. Returns 1
+# when the sign-in fails or belongs to another organisation: sign-ins expire every few weeks, and each renewal offers
+# whichever account the browser holds.
+claude-account-check() {
+    local who=$1 want=$2 out
+    shift 2
+    if ! out=$(env "$@" claude auth status 2>/dev/null); then
+        echo "$who: sign-in required..." >&2
+        env "$@" claude auth login || return 1
+        out=$(env "$@" claude auth status 2>/dev/null)
     fi
-    reply+=(AWS_PROFILE CLAUDE_CODE_USE_BEDROCK)
-    reply=("${(@u)reply}")
+    if [[ -z $want ]]; then
+        return 0
+    fi
+    local re='"orgId"[[:space:]]*:[[:space:]]*"([^"]*)"'
+    if [[ ! $out =~ $re ]]; then
+        echo "$who: cannot read the organisation from 'claude auth status'; the account is not checked" >&2
+        return 0
+    fi
+    if [[ $match[1] != $want ]]; then
+        echo "$who: signed in to the wrong account (organisation $match[1], expected $want)." >&2
+        echo "$who: run '$who auth login' and choose the right account." >&2
+        return 1
+    fi
 }
 
 # Set reply to the env arguments for the launch line both wrappers build: SSH_AUTH_SOCK unset (see its export above),
@@ -119,9 +131,8 @@ claude-launch-env() {
     )
 }
 
-# Launch Claude Code on the work account (Bedrock), in this terminal.
-# The Bedrock environment (~/.claudeenv) and the work settings layer reach only the claude process: no interactive
-# shell holds them.
+# Launch Claude Code on the work account, in this terminal: the sign-in stored in ~/.claude, which the desktop app
+# shares. A CLAUDE_CONFIG_DIR left in the shell is dropped, so the work name never runs another directory's account.
 claude() {
     # Claude Code's shell snapshot carries this function into its Bash tool, where the session's own environment
     # decides.
@@ -129,56 +140,23 @@ claude() {
         command claude "$@"
         return
     fi
-    local mode
+    # `env … claude` runs the binary (env never sees functions); Linux has no /usr/bin/command.
     claude-arg-mode "$@"
-    mode=$REPLY
-    # Fail closed: a ~/.claudeenv that does not load Bedrock would let claude fall through to the first-party account
-    # with work traffic.
-    local envfail="claude: ~/.claudeenv failed to load or lacks CLAUDE_CODE_USE_BEDROCK=1; run ~/dotfiles/hydrate.sh"
-    if [[ $mode == bare ]]; then
-        if [[ -r $HOME/.claudeenv ]]; then
-            (
-                source "$HOME/.claudeenv" && [[ $CLAUDE_CODE_USE_BEDROCK == 1 ]] || { echo "$envfail" >&2; exit 1 }
-                command claude "$@"
-            )
-        else
-            echo "claude: ~/.claudeenv is missing (run ~/dotfiles/hydrate.sh); running without Bedrock" >&2
-            command claude "$@"
-        fi
+    if [[ $REPLY == bare ]]; then
+        env -u CLAUDE_CONFIG_DIR claude "$@"
         return
     fi
-
-    local work_settings=$HOME/.claude/settings.work.json
-    if [[ ! -r $HOME/.claudeenv ]]; then
-        echo "claude: ~/.claudeenv is missing; run ~/dotfiles/hydrate.sh" >&2
-        return 1
-    fi
-    if [[ ! -r $work_settings ]]; then
-        echo "claude: $work_settings is missing; run ~/.claude/scripts/apply-settings.sh" >&2
-        return 1
-    fi
-
-    # Pre-flight: ensure SSO token is valid before launching.
-    # Avoids the AWS SDK hang on expired tokens (Claude Code issue #28032).
-    if [[ -x "$HOME/.claude/scripts/aws-sso-preflight.sh" ]]; then
-        "$HOME/.claude/scripts/aws-sso-preflight.sh"
-    fi
+    claude-account-check claude '__CLAUDE_WORK_ORG_ID__' -u CLAUDE_CONFIG_DIR || return 1
 
     local -a launch
     claude-launch-env
-    launch=(env "${reply[@]}" claude)
+    launch=(env -u CLAUDE_CONFIG_DIR "${reply[@]}" claude)
 
-    # An empty fallback must yield no word, or --fallback-model takes the next flag as its value; it expands in the
-    # subshell, after ~/.claudeenv.
-    (
-        source "$HOME/.claudeenv" && [[ $CLAUDE_CODE_USE_BEDROCK == 1 ]] || { echo "$envfail" >&2; exit 1 }
-        "${launch[@]}" --model opus ${BEDROCK_OPUS_FALLBACK_ARNS:+--fallback-model=$BEDROCK_OPUS_FALLBACK_ARNS} \
-            --settings "$work_settings" --exclude-dynamic-system-prompt-sections "$@"
-    )
+    "${launch[@]}" --model opus --exclude-dynamic-system-prompt-sections "$@"
 }
-# Launch Claude Code with a personal Pro subscription (no Bedrock), in this terminal.
-# Strips every variable ~/.claudeenv exports, plus AWS_PROFILE and CLAUDE_CODE_USE_BEDROCK, so Claude falls back to
-# OAuth login; the shell's NuGet PAT is left alone. Skips the SSO preflight.
+# Launch Claude Code on the personal account, in this terminal: the sign-in stored in ~/.claude-personal, selected
+# with CLAUDE_CONFIG_DIR in every mode, so auth, doctor and the rest target the personal account too. The directory
+# is the opt-in: ~/.claude's hydrate.sh writes its settings.json and setup-platform.sh links the shared content.
 claude-personal() {
     # Claude Code's shell snapshot carries this function into its Bash tool, where the session's own environment
     # decides.
@@ -186,36 +164,30 @@ claude-personal() {
         command claude "$@"
         return
     fi
-    # `env … claude` already runs the binary (env never sees functions); Linux has no /usr/bin/command.
-    local -a work_vars strip early
-    local name
-    claude-work-vars
-    work_vars=("${reply[@]}")
-    for name in "${work_vars[@]}"; do
-        strip+=(-u "$name")
-    done
-    claude-launch-env
-    early=("${reply[@]}")
-    # The work Datadog MCP must not feed work observability data into a personal-account session.
-    local settings='{"disabledMcpjsonServers":["datadog"]}'
-
-    # A bare call still strips the work environment, so auth/doctor/etc. target the personal account.
-    local mode
+    local dir=$HOME/.claude-personal
+    if [[ ! -d $dir ]]; then
+        echo "claude-personal: $dir is missing; create it with:" >&2
+        echo "    mkdir -m 700 ~/.claude-personal && ~/.claude/scripts/apply-settings.sh" >&2
+        return 1
+    fi
     claude-arg-mode "$@"
-    mode=$REPLY
-    if [[ $mode == bare ]]; then
-        env "${strip[@]}" claude "$@"
+    if [[ $REPLY == bare ]]; then
+        env CLAUDE_CONFIG_DIR=$dir claude "$@"
         return
     fi
-
-    # Sign in before the session starts, so a print run does not stall on the browser OAuth redirect.
-    if ! env "${strip[@]}" claude auth status &>/dev/null; then
-        echo "Personal account authentication required..."
-        env "${strip[@]}" claude auth login || return 1
+    claude-account-check claude-personal '__CLAUDE_PERSONAL_ORG_ID__' CLAUDE_CONFIG_DIR=$dir || return 1
+    # In $HOME, ~/.claude/settings.json is also the project's .claude/settings.json, and project settings outrank
+    # the personal account's own.
+    if [[ $PWD -ef $HOME ]]; then
+        echo "claude-personal: started in the home directory, where ~/.claude/settings.json is read as project" >&2
+        echo "claude-personal: settings: the work account's rules and env apply here. Start in a project instead." >&2
     fi
 
-    env "${strip[@]}" "${early[@]}" claude --model opus --settings "$settings" \
-        --exclude-dynamic-system-prompt-sections "$@"
+    local -a launch
+    claude-launch-env
+    launch=(env "${reply[@]}" CLAUDE_CONFIG_DIR=$dir claude)
+
+    "${launch[@]}" --model opus --exclude-dynamic-system-prompt-sections "$@"
 }
 
 alias cat='bat --paging=never'
